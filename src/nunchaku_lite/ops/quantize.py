@@ -71,6 +71,8 @@ def svdq_quantize_w4a4_act_fuse_lora_cuda(
     output, oscales, lora_act_out = _alloc_quantize_buffers(
         input, output, oscales, lora_down, lora_act_out, fp4, pad_size
     )
+    # The kernel reads rows as densely packed and ignores strides, so a channel slice would be misread silently.
+    input = input.contiguous()
     get_ops().quantize_w4a4_act_fuse_lora(input, output, oscales, lora_down, lora_act_out, smooth, fuse_glu, fp4)
     return output, oscales, lora_act_out
 
@@ -116,6 +118,7 @@ def svdq_quantize_w4a4_act_hadamard_fuse_lora_cuda(
     output, oscales, lora_act_out = _alloc_quantize_buffers(
         input, output, oscales, lora_down, lora_act_out, fp4, pad_size
     )
+    input = input.contiguous()  # the kernel ignores strides, as above
     op(input, output, oscales, lora_down, lora_act_out, smooth, fuse_glu, fp4)
     return output, oscales, lora_act_out
 
