@@ -363,14 +363,14 @@ class SVDQW4A4Linear(nn.Module):
             from .ops.mps import svdq_linear_mps
 
             return svdq_linear_mps(self, x)
-        lead = x.shape[:-1]
+        leading_shape = x.shape[:-1]
         # The native kernels abort the process when the input dtype differs from the low-rank weights'.
         x = x.reshape(-1, x.shape[-1]).to(self.proj_down.dtype)
         if output is None:
             output = torch.empty(x.shape[0], self.out_features, dtype=x.dtype, device=x.device)
         quantized_x, ascales, lora_act_out = self.quantize(x)
         output = self.forward_quant(quantized_x, ascales, lora_act_out, output)
-        return output.reshape(*lead, self.out_features)
+        return output.reshape(*leading_shape, self.out_features)
 
     def __repr__(self):
         """Return a compact representation with quantization metadata.

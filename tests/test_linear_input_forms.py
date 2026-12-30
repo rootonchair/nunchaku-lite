@@ -27,20 +27,20 @@ def kernel_inputs(monkeypatch):
 
 @pytest.mark.parametrize("precision, rotation", [("nvfp4", None), ("int4", None), ("int4", "hadamard")])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("lead", [(5,), (2, 5), (2, 1, 5), (2, 3, 1, 5)])
+@pytest.mark.parametrize("leading_shape", [(5,), (2, 5), (2, 1, 5), (2, 3, 1, 5)])
 def test_any_shape_and_float32_reach_the_kernel_flat_in_the_layer_dtype(
-    kernel_inputs, precision, rotation, dtype, lead
+    kernel_inputs, precision, rotation, dtype, leading_shape
 ):
     layer = SVDQW4A4Linear(64, 128, precision=precision, input_rotation=rotation)
-    x = torch.randn(*lead, 64, dtype=dtype)
+    x = torch.randn(*leading_shape, 64, dtype=dtype)
 
     out = layer(x)
 
     flat = x.reshape(-1, 64).to(torch.bfloat16)
     assert kernel_inputs[0].dtype == torch.bfloat16
     assert torch.equal(kernel_inputs[0], flat)
-    assert out.shape == (*lead, 128) and out.dtype == torch.bfloat16
-    assert torch.equal(out[..., 0], flat.sum(-1).reshape(lead))  # rows stay in order
+    assert out.shape == (*leading_shape, 128) and out.dtype == torch.bfloat16
+    assert torch.equal(out[..., 0], flat.sum(-1).reshape(leading_shape))  # rows stay in order
 
 
 def test_matching_input_is_not_copied(kernel_inputs):
