@@ -348,27 +348,29 @@ class SVDQW4A4Linear(nn.Module):
         return result
 
     def forward(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
-        """Apply the quantized projection to a batched sequence tensor.
+        """Apply the quantized projection over the last dimension, like ``nn.Linear``.
 
         Args:
-            x: Input tensor with shape ``(batch, sequence, channels)``.
+            x: Input tensor with shape ``(..., channels)``. On CUDA it is cast to the layer's dtype, as autocast
+                does for the ``nn.Linear`` this layer replaces.
             output: Optional flattened preallocated output buffer.
 
         Returns:
-            Output tensor with shape ``(batch, sequence, out_features)``.
+            Output tensor with shape ``(..., out_features)``.
         """
 
         if x.device.type == "mps":
             from .ops.mps import svdq_linear_mps
 
             return svdq_linear_mps(self, x)
-        batch_size, seq_len, channels = x.shape
-        x = x.reshape(batch_size * seq_len, channels)
+        leading_shape = x.shape[:-1]
+        # The native kernels abort the process when the input dtype differs from the low-rank weights'.
+        x = x.reshape(-1, x.shape[-1]).to(self.proj_down.dtype)
         if output is None:
-            output = torch.empty(batch_size * seq_len, self.out_features, dtype=x.dtype, device=x.device)
+            output = torch.empty(x.shape[0], self.out_features, dtype=x.dtype, device=x.device)
         quantized_x, ascales, lora_act_out = self.quantize(x)
         output = self.forward_quant(quantized_x, ascales, lora_act_out, output)
-        return output.reshape(batch_size, seq_len, -1)
+        return output.reshape(*leading_shape, self.out_features)
 
     def __repr__(self):
         """Return a compact representation with quantization metadata.
