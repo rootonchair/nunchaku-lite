@@ -276,6 +276,31 @@ from nunchaku_lite.lora.core.runtime import NunchakuPipelineLoraMixin, bind_pipe
 bind_pipeline_lora_methods(pipe, NunchakuPipelineLoraMixin)
 ```
 
+## W4A4 mixture-of-experts layers
+
+`nunchaku_lite.ops.moe_w4a4_cuda` runs all experts of a mixture-of-experts layer in one call, instead of
+one W4A4 GEMM call per expert. It supports layers in which every head has its own experts:
+
+```python
+from nunchaku_lite.ops import moe_w4a4_cuda
+
+y = moe_w4a4_cuda(
+    x,                           # bf16 (tokens, heads, d_head)
+    token_ids, probs, offsets,   # routed (token, expert) pairs, sorted by expert
+    qweight_gate, wscales_gate,  # packed like W4A4 linear weights, one expert after another
+    qweight_up, wscales_up,
+    qweight_down, wscales_down,
+    d_expert=2048,
+    activation="swiglu7",        # or "swiglu"
+    fp4=True,                    # NVFP4; False: INT4, optionally with hadamard=True
+)                                # float32 (tokens, heads, d_head)
+```
+
+The experts are SwiGLU layers without biases: `"swiglu"` is `silu(gate) * up`, `"swiglu7"` the clamped variant of
+MAGI-2. Use `heads = 1` for layers whose experts see all channels. The docstring has the formulas and tensor layouts.
+NVFP4 needs compute capability 12.0 or later, INT4 needs 8.0 or later. The op has no low-rank branch.
+`benchmarks/benchmark_moe_w4a4.py` times it with random weights.
+
 ## Adapter Registry
 
 Adapters implement a small protocol:

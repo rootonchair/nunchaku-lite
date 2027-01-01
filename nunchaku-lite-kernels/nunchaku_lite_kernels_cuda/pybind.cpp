@@ -14,6 +14,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("per_head_qk_norm_rope3d_", nunchaku_lite::ops::per_head_qk_norm_rope3d_)
         .def("add_rmsnorm_modulate_", nunchaku_lite::ops::add_rmsnorm_modulate_)
         .def("silu_mul", nunchaku_lite::ops::silu_mul)
+        .def("moe_w4a4", nunchaku_lite::ops::moe_w4a4)
         .def("fused_rms_norm_modulate", nunchaku_lite::ops::fused_rms_norm_modulate)
         .def("fused_affine_modulate", nunchaku_lite::ops::fused_affine_modulate)
         .def("attention_fp16", nunchaku_lite::ops::attention_fp16);

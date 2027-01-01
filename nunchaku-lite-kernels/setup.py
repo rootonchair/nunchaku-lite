@@ -183,6 +183,7 @@ if __name__ == "__main__":
                 "nunchaku_lite_kernels_cuda/kernels/cross_head_qk_norm_rope.cu",
                 "nunchaku_lite_kernels_cuda/kernels/per_head_qk_norm_rope3d.cu",
                 "nunchaku_lite_kernels_cuda/kernels/ltx2_decoder_block.cu",
+                "nunchaku_lite_kernels_cuda/kernels/moe_w4a4.cu",
             ],
             extra_compile_args={
                 "gcc": gcc_flags,
