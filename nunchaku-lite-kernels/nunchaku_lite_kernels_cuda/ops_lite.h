@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "interop/torch.h"
@@ -45,6 +46,22 @@ torch::Tensor add_rmsnorm_modulate_(torch::Tensor x,
                                     double eps);
 
 torch::Tensor silu_mul(torch::Tensor gate_up);
+
+torch::Tensor moe_w4a4(torch::Tensor x,
+                       torch::Tensor token_ids,
+                       torch::Tensor probs,
+                       torch::Tensor offsets,
+                       torch::Tensor qweight_gate,
+                       torch::Tensor wscales_gate,
+                       torch::Tensor qweight_up,
+                       torch::Tensor wscales_up,
+                       torch::Tensor qweight_down,
+                       torch::Tensor wscales_down,
+                       std::optional<torch::Tensor> gains,
+                       int64_t d_expert,
+                       std::string activation,
+                       bool fp4,
+                       bool hadamard);
 
 torch::Tensor fused_rms_norm_modulate(torch::Tensor x,
                                       std::optional<torch::Tensor> norm_weight,

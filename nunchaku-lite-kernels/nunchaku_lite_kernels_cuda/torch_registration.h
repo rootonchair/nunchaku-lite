@@ -195,6 +195,38 @@ torch::Tensor dispatch_silu_mul(torch::Tensor gate_up) {
     return nunchaku_lite::ops::silu_mul(gate_up);
 }
 
+torch::Tensor dispatch_moe_w4a4(torch::Tensor x,
+                                torch::Tensor token_ids,
+                                torch::Tensor probs,
+                                torch::Tensor offsets,
+                                torch::Tensor qweight_gate,
+                                torch::Tensor wscales_gate,
+                                torch::Tensor qweight_up,
+                                torch::Tensor wscales_up,
+                                torch::Tensor qweight_down,
+                                torch::Tensor wscales_down,
+                                OptionalTensor gains,
+                                int64_t d_expert,
+                                std::string activation,
+                                bool fp4,
+                                bool hadamard) {
+    return nunchaku_lite::ops::moe_w4a4(x,
+                                        token_ids,
+                                        probs,
+                                        offsets,
+                                        qweight_gate,
+                                        wscales_gate,
+                                        qweight_up,
+                                        wscales_up,
+                                        qweight_down,
+                                        wscales_down,
+                                        gains,
+                                        d_expert,
+                                        activation,
+                                        fp4,
+                                        hadamard);
+}
+
 } // namespace
 #endif // NUNCHAKU_LITE_METAL_BUILD
 
@@ -238,6 +270,10 @@ TORCH_LIBRARY(nunchaku_lite_kernels, ops) {
     ops.def("add_rmsnorm_modulate_(Tensor(a!) x, Tensor residual, Tensor? weight, Tensor one_plus_scale, "
             "Tensor shift, float eps) -> Tensor");
     ops.def("silu_mul(Tensor gate_up) -> Tensor");
+    ops.def("moe_w4a4(Tensor x, Tensor token_ids, Tensor probs, Tensor offsets, "
+            "Tensor qweight_gate, Tensor wscales_gate, Tensor qweight_up, Tensor wscales_up, "
+            "Tensor qweight_down, Tensor wscales_down, Tensor? gains, int d_expert, "
+            "str activation, bool fp4, bool hadamard) -> Tensor");
     // SVDQ W8A8 / W4A8 ops (MPS backend; Neural Accelerator int8 matmul on M5-class GPUs).
     ops.def("svdq_quantize_act_int8(Tensor x, Tensor inv_smooth, float shift) -> (Tensor, Tensor)");
     ops.def("svdq_gemm_w8a8(Tensor a, Tensor w8, Tensor ascale, Tensor wsc, Tensor lact, "
@@ -266,6 +302,7 @@ TORCH_LIBRARY(nunchaku_lite_kernels, ops) {
     ops.impl("per_head_qk_norm_rope3d_", torch::kCUDA, &dispatch_per_head_qk_norm_rope3d_);
     ops.impl("add_rmsnorm_modulate_", torch::kCUDA, &dispatch_add_rmsnorm_modulate_);
     ops.impl("silu_mul", torch::kCUDA, &dispatch_silu_mul);
+    ops.impl("moe_w4a4", torch::kCUDA, &dispatch_moe_w4a4);
 #endif
 
 #ifdef NUNCHAKU_LITE_METAL_BUILD

@@ -139,6 +139,14 @@ def _fake_silu_mul(gate_up):
     return gate_up.new_empty((*gate_up.shape[:-1], gate_up.shape[-1] // 2))
 
 
+@torch.library.register_fake(add_op_namespace_prefix("moe_w4a4"))
+def _fake_moe_w4a4(
+    x, token_ids, probs, offsets, qweight_gate, wscales_gate, qweight_up, wscales_up, qweight_down, wscales_down,
+    gains, d_expert: int, activation: str, fp4: bool, hadamard: bool,
+):  # fmt: skip
+    return x.new_empty(x.shape, dtype=torch.float32)
+
+
 @torch.library.register_fake(add_op_namespace_prefix("svdq_quantize_act_int8"))
 def _fake_svdq_quantize_act_int8(x, inv_smooth, shift: float):
     return x.new_empty(x.shape, dtype=torch.int8), x.new_empty(x.shape[:1], dtype=torch.float32)
@@ -191,6 +199,7 @@ fused_cross_head_qk_norm_rope = ops.fused_cross_head_qk_norm_rope
 per_head_qk_norm_rope3d_ = ops.per_head_qk_norm_rope3d_
 add_rmsnorm_modulate_ = ops.add_rmsnorm_modulate_
 silu_mul = ops.silu_mul
+moe_w4a4 = ops.moe_w4a4
 gemv_awq = ops.gemv_awq
 attention_fp16 = ops.attention_fp16
 # MPS (Metal) SVDQ ops; implemented for the MPS device only.
@@ -408,6 +417,7 @@ __all__ = [
     "fused_rms_norm_modulate",
     "gemm_w4a4",
     "gemv_awq",
+    "moe_w4a4",
     "ops",
     "per_head_qk_norm_rope3d_",
     "qk_norm_rope_mps_",
