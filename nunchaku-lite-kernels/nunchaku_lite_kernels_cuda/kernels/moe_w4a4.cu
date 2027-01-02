@@ -18,8 +18,12 @@
 // activations. Weights use the nunchaku W4A4 packing (rows in blocks of 128), one expert after another.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/arange.h>
+#include <ATen/ops/cat.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/minimum.h>
 #include <ATen/ops/ones.h>
+#include <ATen/ops/repeat_interleave.h>
 #include <ATen/ops/zeros_like.h>
 #include <c10/cuda/CUDAException.h>
 #include <torch/types.h>
@@ -31,7 +35,6 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <vector>
 
 namespace nunchaku_lite::ops {
 namespace {
@@ -63,7 +66,9 @@ struct Args {
     const void *s_gate, *s_up, *s_down; // NVFP4: packed E4M3 scales; INT4: bf16 [expert, K / 64, N]
     const float *gains;                 // [experts, 3] extra scale of gate, up and down
     uint32_t *xq, *xs;                  // [tokens * heads, d_head / 8] codes, [tokens * heads, d_head / 64] scales
+    float *xf;                          // NVFP4: [tokens * heads] factor of every rounded row
     uint32_t *hq, *hs;                  // [tiles of a launch * TILE_ROWS, d_expert / 8] and / 64
+    float hidden_gain;                  // the hidden activations are rounded after multiplying with this
     int heads, experts_per_head, d_head, d_expert, first_tile;
 };
 
@@ -177,6 +182,14 @@ DEV void hadamard64(Frag &f, int lane) {
     }
 }
 
+// The value of a positive E4M3 byte.
+DEV float e4m3_value(uint32_t byte) {
+    return byte < 8 ? float(byte) * (1.0f / 512.0f) : __uint_as_float((byte << 20) + 0x3C000000u);
+}
+
+// 2^n, exactly.
+DEV float power_of_two(int n) { return __uint_as_float(uint32_t(n + 127) << 23); }
+
 // Rounds 16 x 64 values to 4 bits. A row of 64 channels becomes 8 consecutive words of codes (lane quad, word = lane %
 // 4 and
 // + 4) and one scale word: four E4M3 scales (NVFP4) or one float (INT4).
@@ -190,6 +203,7 @@ template<Mode MODE> DEV void quantize(Frag f, int lane, uint32_t *const (&q)[2],
 #pragma unroll
     for (int r = 0; r < 2; r++) {
         float scale[4];
+        uint32_t stored = 0;   // NVFP4: the scales as E4M3
         uint32_t mine[2] = {}; // byte i % 4 of word i / 4: this lane's two channels of word i
 #pragma unroll
         for (int g = 0; g < GROUPS; g++) {
@@ -200,9 +214,14 @@ template<Mode MODE> DEV void quantize(Frag f, int lane, uint32_t *const (&q)[2],
             m        = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
             m        = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
             scale[g] = fmaxf(m * INV_QM, 1e-12f);
-            if constexpr (FP4)
-                scale[g] = fminf(scale[g], 448.0f);
-            const float inv = rcp(scale[g]);
+        }
+        if constexpr (FP4)
+            stored = pack_fp8x4(scale[0], scale[1], scale[2], scale[3]);
+#pragma unroll
+        for (int g = 0; g < GROUPS; g++) {
+            // E4M3 keeps 3 bits of the mantissa: divide by what the MMA will multiply with, not by the exact scale
+            const float used = FP4 ? e4m3_value((stored >> (8 * g)) & 0x7F) : scale[g];
+            const float inv  = used > 0.0f ? rcp(used) : 0.0f;
 #pragma unroll
             for (int i = 0; i < PER; i++) {
                 const float2 a = f.v[r][g * PER + i];
@@ -223,7 +242,7 @@ template<Mode MODE> DEV void quantize(Frag f, int lane, uint32_t *const (&q)[2],
             q[r][lane % 4]     = words[0];
             q[r][lane % 4 + 4] = words[1];
             if (lane % 4 == 0)
-                *s[r] = FP4 ? pack_fp8x4(scale[0], scale[1], scale[2], scale[3]) : __float_as_uint(scale[0]);
+                *s[r] = FP4 ? stored : __float_as_uint(scale[0]);
         }
     }
 }
@@ -231,6 +250,32 @@ template<Mode MODE> DEV void quantize(Frag f, int lane, uint32_t *const (&q)[2],
 template<Mode MODE> __global__ void quantize_rows(Args args, int64_t rows) { // one warp per 16 rows, block = 4 warps
     const int lane = threadIdx.x % 32, K = args.d_head;
     const int64_t first = (int64_t(blockIdx.x) * 4 + threadIdx.x / 32) * 16 + lane / 4;
+    // E4M3 scales reach from 0.002 to 448, so small rows would lose their precision. NVFP4 rows are first multiplied
+    // with a power of two that brings the largest value between 1024 and 2048: then the largest scale is below 342.
+    float gain[2] = {1.0f, 1.0f};
+    if constexpr (MODE == NVFP4) {
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int64_t row = first + r * 8;
+            const bool on     = row < rows;
+            float m           = 0.0f;
+            for (int i = lane % 4; on && i < K / 8; i += 4) { // 8 channels at a time
+                const uint4 v = reinterpret_cast<const uint4 *>(args.x + row * K)[i];
+                const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    m = fmaxf(m, fmaxf(__uint_as_float((words[j] << 16) & 0x7FFF0000u),
+                                       __uint_as_float(words[j] & 0x7FFF0000u)));
+            }
+            m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+            const int exponent = int(__float_as_uint(m) >> 23) - 127; // -127: zero, 128: infinite
+            const int up       = exponent == -127 || exponent == 128 ? 0 : (exponent < -110 ? 120 : 10 - exponent);
+            gain[r]            = power_of_two(up);
+            if (on && lane % 4 == 0)
+                args.xf[row] = power_of_two(-up);
+        }
+    }
     for (int k = 0; k < K / 64; k++) {
         Frag f;
         uint32_t *q[2], *s[2];
@@ -246,7 +291,7 @@ template<Mode MODE> __global__ void quantize_rows(Args args, int64_t rows) { // 
                 if (on) {
                     const __nv_bfloat162 v =
                         *reinterpret_cast<const __nv_bfloat162 *>(args.x + row * K + k * 64 + i * 8 + lane % 4 * 2);
-                    f.v[r][i] = make_float2(__bfloat162float(v.x), __bfloat162float(v.y));
+                    f.v[r][i] = make_float2(__bfloat162float(v.x) * gain[r], __bfloat162float(v.y) * gain[r]);
                 }
             }
         }
@@ -466,7 +511,13 @@ template<Mode MODE, Step STEP, Activation ACT> __global__ void expert_gemm(Args 
 
     const int channel = block * 128 + first_pack * 16;
     if constexpr (STEP == GATE_UP) {
-        const float gain_gate = args.gains[expert * 3], gain_up = args.gains[expert * 3 + 1];
+        float gain_gate[2], gain_up[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const float row = MODE == NVFP4 && on[r] ? args.xf[x_row[r]] : 1.0f;
+            gain_gate[r]    = args.gains[expert * 3] * row;
+            gain_up[r]      = args.gains[expert * 3 + 1] * row;
+        }
 #pragma unroll
         for (int g = 0; g < PACKS / 4; g++) { // 64 hidden channels
             Frag hidden;
@@ -475,8 +526,10 @@ template<Mode MODE, Step STEP, Activation ACT> __global__ void expert_gemm(Args 
 #pragma unroll
                 for (int j = 0; j < 4; j++) { // channels 0-7 row 0, row 1, channels 8-15 row 0, row 1
                     const float *gate = c[0][g * 4 + p] + j * 2, *up = c[1][g * 4 + p] + j * 2;
-                    hidden.v[j % 2][p * 2 + j / 2] = make_float2(activate<ACT>(gate[0] * gain_gate, up[0] * gain_up),
-                                                                 activate<ACT>(gate[1] * gain_gate, up[1] * gain_up));
+                    const float gg = gain_gate[j % 2], gu = gain_up[j % 2];
+                    hidden.v[j % 2][p * 2 + j / 2] =
+                        make_float2(activate<ACT>(gate[0] * gg, up[0] * gu) * args.hidden_gain,
+                                    activate<ACT>(gate[1] * gg, up[1] * gu) * args.hidden_gain);
                 }
             uint32_t *hq[2], *hs[2];
 #pragma unroll
@@ -492,7 +545,7 @@ template<Mode MODE, Step STEP, Activation ACT> __global__ void expert_gemm(Args 
         for (int r = 0; r < 2; r++) {
             if (!on[r])
                 continue;
-            const float s = args.probs[start + lane / 4 + r * 8] * args.gains[expert * 3 + 2];
+            const float s = args.probs[start + lane / 4 + r * 8] * args.gains[expert * 3 + 2] / args.hidden_gain;
             float *dst    = args.y + x_row[r] * N + channel + lane % 4 * 2;
 #pragma unroll
             for (int p = 0; p < PACKS; p++)
@@ -518,6 +571,9 @@ void launch(Args args, int64_t rows, int tiles, int tiles_per_launch, cudaStream
     const auto blocks = [](int count, int channels, int packs) {
         return dim3(unsigned(count) * (channels / (packs * 16)));
     };
+    // swiglu7 stays below 56, so 32 times its values still fit the E4M3 scales, and small ones keep their precision.
+    // swiglu has no limit.
+    args.hidden_gain = MODE == NVFP4 && ACT == SWIGLU7 ? 32.0f : 1.0f;
     quantize_rows<MODE><<<dim3((rows + 63) / 64), dim3(128), 0, stream>>>(args, rows);
     for (int first = 0; first < tiles; first += tiles_per_launch) {
         const int count = std::min(tiles - first, tiles_per_launch);
@@ -593,24 +649,29 @@ torch::Tensor moe_w4a4(torch::Tensor x,
     if (pairs == 0 || rows == 0)
         return y;
 
-    // Split the pairs of every expert into tiles.
+    offsets             = offsets.to(x.device());
     const auto on_cpu   = offsets.cpu().contiguous();
     const int64_t *ends = on_cpu.data_ptr<int64_t>();
     TORCH_CHECK(ends[0] == 0 && ends[experts] == pairs, "offsets must start at 0 and end at the number of pairs");
-    std::vector<int32_t> tile_expert, tile_start, tile_end;
+    int64_t tiles = 0;
     for (int64_t e = 0; e < experts; e++) {
         TORCH_CHECK(ends[e] <= ends[e + 1], "offsets must not decrease");
-        for (int64_t at = ends[e]; at < ends[e + 1]; at += TILE_ROWS) {
-            tile_expert.push_back(int32_t(e));
-            tile_start.push_back(int32_t(at));
-            tile_end.push_back(int32_t(std::min<int64_t>(at + TILE_ROWS, ends[e + 1])));
-        }
+        tiles += (ends[e + 1] - ends[e] + TILE_ROWS - 1) / TILE_ROWS;
     }
-    const int64_t tiles = int64_t(tile_expert.size());
-    std::vector<int32_t> table(tile_expert);
-    table.insert(table.end(), tile_start.begin(), tile_start.end());
-    table.insert(table.end(), tile_end.begin(), tile_end.end());
-    const auto table_gpu = at::from_blob(table.data(), {3 * tiles}, torch::kInt32).to(x.device());
+
+    // Split the pairs of every expert into tiles. This runs on the GPU: a table copied from the CPU would wait behind
+    // every upload that another stream has queued (streamed weights, for example).
+    const auto begins      = offsets.slice(0, 0, experts);
+    const auto ends_gpu    = offsets.slice(0, 1);
+    const auto per_expert  = (ends_gpu - begins + (TILE_ROWS - 1)).floor_divide(TILE_ROWS);
+    const auto first_tiles = per_expert.cumsum(0) - per_expert;
+    // The expert of every tile: expert e, per_expert[e] times. The std::optional makes `tiles` the size of the result;
+    // a plain integer would be a repeat count.
+    const auto tile_expert = at::repeat_interleave(per_expert, std::optional<int64_t>(tiles));
+    const auto number      = at::arange(tiles, offsets.options()) - first_tiles.index_select(0, tile_expert);
+    const auto tile_start  = begins.index_select(0, tile_expert) + number * TILE_ROWS;
+    const auto tile_end    = at::minimum(tile_start + TILE_ROWS, ends_gpu.index_select(0, tile_expert));
+    const auto table_gpu   = at::cat({tile_expert, tile_start, tile_end}).to(torch::kInt32);
 
     const int64_t tile_bytes   = TILE_ROWS * (d_expert / 2 + d_expert / 16);
     const int tiles_per_launch = int(std::min(tiles, std::max<int64_t>(1, SCRATCH_BYTES / tile_bytes)));
@@ -618,6 +679,7 @@ torch::Tensor moe_w4a4(torch::Tensor x,
         return at::empty({n, channels}, x.options().dtype(torch::kInt32));
     };
     const auto xq = scratch(rows, d_head / 8), xs = scratch(rows, d_head / 64);
+    const auto xf = at::empty({fp4 ? rows : 1}, x.options().dtype(torch::kFloat32));
     const auto hq = scratch(int64_t(tiles_per_launch) * TILE_ROWS, d_expert / 8),
                hs = scratch(int64_t(tiles_per_launch) * TILE_ROWS, d_expert / 64);
 
@@ -638,6 +700,7 @@ torch::Tensor moe_w4a4(torch::Tensor x,
     args.gains       = gains->data_ptr<float>();
     args.xq          = static_cast<uint32_t *>(xq.data_ptr());
     args.xs          = static_cast<uint32_t *>(xs.data_ptr());
+    args.xf          = xf.data_ptr<float>();
     args.hq          = static_cast<uint32_t *>(hq.data_ptr());
     args.hs          = static_cast<uint32_t *>(hs.data_ptr());
     args.heads = int(heads), args.experts_per_head = int(experts / heads), args.d_head = int(d_head),
