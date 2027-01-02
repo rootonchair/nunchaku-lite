@@ -67,8 +67,14 @@ def test_wrapper_rejects_unsupported_arguments():
 # --- native op --------------------------------------------------------------------------
 
 
-def _round_activation(x, mode):
-    """4-bit rounding of the kernel, in float32: groups of 16 (NVFP4) or 64 channels."""
+def _row_gain(x):
+    """Power of two that brings the largest value of every row between 1024 and 2048."""
+    largest = x.abs().amax(-1, keepdim=True)
+    return torch.where(largest > 0, torch.exp2(10 - largest.clamp_min(1e-30).log2().floor()), 1.0)
+
+
+def _round_activation(x, mode, gain=1.0):
+    """4-bit rounding of the kernel, in float32: groups of 16 (NVFP4, after multiplying with gain) or 64 channels."""
     if mode == "int4_hadamard":
         x = hadamard_rotate(x)
     groups = x.reshape(-1, 16 if mode == "nvfp4" else 64)
@@ -77,9 +83,10 @@ def _round_activation(x, mode):
         scale = (largest / 7).clamp_min(1e-12)
         return ((groups / scale).round().clamp(-8, 7) * scale).view(x.shape)
     values = FP4_VALUES.to(x)
-    scale = (largest / 6).clamp(1e-12, 448)  # codes come from the exact scale, which is then stored as E4M3
-    codes = torch.bucketize((groups / scale).abs(), (values[1:] + values[:-1]) / 2)
-    return (values[codes] * groups.sign() * scale.to(torch.float8_e4m3fn).float()).view(x.shape)
+    groups = (x * gain).reshape(-1, 16)
+    scale = (groups.abs().amax(-1, keepdim=True) / 6).clamp_max(448).to(torch.float8_e4m3fn).float()
+    codes = torch.bucketize((groups / scale.clamp_min(1e-12)).abs(), (values[1:] + values[:-1]) / 2)
+    return (values[codes] * groups.sign() * scale).view(x.shape) / gain
 
 
 def _random_weight(experts, n, k, mode):
@@ -149,17 +156,38 @@ def test_native_op_matches_pytorch(mode, heads, d_head, d_expert, activation):
         ids, head = token_ids[pairs].long(), e // (experts // heads)
         if len(ids) == 0:
             continue
-        rounded = _round_activation(x[ids, head].float(), mode)
+        rounded = _round_activation(x[ids, head].float(), mode, _row_gain(x[ids, head].float()))
         g, u = rounded @ gate[2][e].T * gains[e, 0], rounded @ up[2][e].T * gains[e, 1]
         if activation == "swiglu7":
             g, u = g.clamp_max(7), u.clamp(-7, 7)
             hidden = g * torch.sigmoid(1.702 * g) * (u + 1)
         else:
             hidden = torch.nn.functional.silu(g) * u
-        hidden = _round_activation(hidden, mode)
+        hidden = _round_activation(hidden, mode, 32.0 if activation == "swiglu7" else 1.0)
         expected[:, head].index_add_(0, ids, hidden @ down[2][e].T * gains[e, 2] * probs[pairs, None])
     assert y.dtype == torch.float32 and y.shape == x.shape
     assert (y - expected).norm() / expected.norm() < 5e-3
+
+
+@requires_native_op
+@pytest.mark.parametrize("size", [1e-3, 1e-2, 1.0])
+def test_nvfp4_keeps_the_precision_of_small_inputs(size):
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("nvfp4 experts need a newer GPU")
+    torch.manual_seed(0)
+    tokens, d_head, d_expert = 256, 512, 2048
+    x = (torch.randn(tokens, 1, d_head, device="cuda") * size).to(torch.bfloat16)
+    gate, up = (_random_weight(1, d_expert, d_head, "nvfp4") for _ in range(2))
+    down = _random_weight(1, d_head, d_expert, "nvfp4")
+    token_ids, offsets = torch.arange(tokens, device="cuda").int(), torch.tensor([0, tokens], device="cuda")
+    y = moe_w4a4_cuda(
+        x, token_ids, torch.ones(tokens, device="cuda"), offsets, *gate[:2], *up[:2], *down[:2],
+        d_expert=d_expert, activation="swiglu7", fp4=True,
+    )[:, 0]  # fmt: skip
+    g, u = (x[:, 0].float() @ w[2][0].T for w in (gate, up))
+    g, u = g.clamp_max(7), u.clamp(-7, 7)
+    unrounded = (g * torch.sigmoid(1.702 * g) * (u + 1)) @ down[2][0].T
+    assert (y - unrounded).norm() / unrounded.norm() < 0.25
 
 
 @requires_native_op

@@ -39,7 +39,9 @@ def moe_w4a4_cuda(
     - ``"swiglu7"`` (MAGI-2): the same with both inputs clamped,
       ``min(g, 7) * sigmoid(1.702 * min(g, 7)) * (clamp(u, -7, 7) + 1)``.
 
-    ``x`` and ``h`` are rounded to 4 bits like the input of any other W4A4 layer.
+    ``x`` and ``h`` are rounded to 4 bits like the input of any other W4A4 layer. For NVFP4, every row of ``x``
+    is first multiplied with a power of two (and divided by it afterwards), and so is ``h`` of ``"swiglu7"``,
+    because the E4M3 scales of very small values would be too coarse.
 
     Args:
         x: bf16 activations with shape ``(tokens, heads, d_head)``.
